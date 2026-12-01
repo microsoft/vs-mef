@@ -461,6 +461,64 @@ namespace Microsoft.VisualStudio.Composition.Tests
             Assert.False(part.DisposeAsyncCalled);
         }
 
+        /// <summary>
+        /// Verifies that synchronously disposing an export of an async-only disposable part
+        /// blocks until the part is disposed, and that subsequent disposal calls have no effect.
+        /// </summary>
+        [Fact]
+        public async Task AsyncDisposableExportDisposeDisposesAsyncOnlyPartOnce()
+        {
+            AsyncDisposablePart.DisposalCount = 0;
+            ExportProvider exportProvider = await CreateExportProviderAsync(joinableTaskFactory: null, typeof(AsyncDisposablePart), typeof(AsyncDisposablePartFactory));
+            AsyncDisposablePartFactory partFactory = exportProvider.GetExportedValue<AsyncDisposablePartFactory>();
+            AsyncDisposableExport<AsyncDisposablePart> export = partFactory.Factory.CreateAsyncDisposableExport();
+
+            export.Dispose();
+            Assert.Equal(1, AsyncDisposablePart.DisposalCount);
+
+            export.Dispose();
+            await export.DisposeAsync();
+            Assert.Equal(1, AsyncDisposablePart.DisposalCount);
+
+            await exportProvider.DisposeAsync();
+            Assert.Equal(1, AsyncDisposablePart.DisposalCount);
+        }
+
+        /// <summary>
+        /// Verifies that an export of a part implementing both <see cref="IDisposable"/> and <see cref="IAsyncDisposable"/>
+        /// is disposed exactly once using the mechanism of the first disposal call, regardless of repeated or mixed disposal calls.
+        /// </summary>
+        [Theory]
+        [InlineData(false)]
+        [InlineData(true)]
+        public async Task AsyncDisposableExportMixedDisposalDisposesDualPartOnce(bool disposeAsyncFirst)
+        {
+            ExportProvider exportProvider = await CreateExportProviderAsync(joinableTaskFactory: null, typeof(DualDisposablePart), typeof(DualDisposablePartFactory));
+            DualDisposablePartFactory partFactory = exportProvider.GetExportedValue<DualDisposablePartFactory>();
+            AsyncDisposableExport<DualDisposablePart> export = partFactory.Factory.CreateAsyncDisposableExport();
+            DualDisposablePart part = export.Value;
+
+            if (disposeAsyncFirst)
+            {
+                await export.DisposeAsync();
+                await export.DisposeAsync();
+                export.Dispose();
+            }
+            else
+            {
+                export.Dispose();
+                export.Dispose();
+                await export.DisposeAsync();
+            }
+
+            Assert.Equal(disposeAsyncFirst ? 0 : 1, part.DisposeCount);
+            Assert.Equal(disposeAsyncFirst ? 1 : 0, part.DisposeAsyncCount);
+
+            await exportProvider.DisposeAsync();
+            Assert.Equal(disposeAsyncFirst ? 0 : 1, part.DisposeCount);
+            Assert.Equal(disposeAsyncFirst ? 1 : 0, part.DisposeAsyncCount);
+        }
+
         [Fact]
         public async Task GetExportedValueOfExportProviderDoesNotFailContainerDisposal()
         {
@@ -536,18 +594,22 @@ namespace Microsoft.VisualStudio.Composition.Tests
         [Export]
         public class DualDisposablePart : IDisposable, IAsyncDisposable
         {
-            internal bool DisposeCalled { get; private set; }
+            internal bool DisposeCalled => this.DisposeCount > 0;
 
-            internal bool DisposeAsyncCalled { get; private set; }
+            internal bool DisposeAsyncCalled => this.DisposeAsyncCount > 0;
+
+            internal int DisposeCount { get; private set; }
+
+            internal int DisposeAsyncCount { get; private set; }
 
             public void Dispose()
             {
-                this.DisposeCalled = true;
+                this.DisposeCount++;
             }
 
             public ValueTask DisposeAsync()
             {
-                this.DisposeAsyncCalled = true;
+                this.DisposeAsyncCount++;
                 return default;
             }
         }
