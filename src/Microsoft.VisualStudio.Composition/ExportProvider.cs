@@ -777,6 +777,16 @@ namespace Microsoft.VisualStudio.Composition
             Requires.NotNull(exportFactoryType, nameof(exportFactoryType));
             Requires.NotNull(exportMetadata, nameof(exportMetadata));
 
+            object? metadata = exportFactoryType.GenericTypeArguments.Length > 1
+                ? this.GetStrongTypedMetadata(exportMetadata, exportFactoryType.GenericTypeArguments[1])
+                : null;
+
+            // Prefer an export factory that exposes each export's lifetime, so it can be disposed asynchronously.
+            if (ExportFactory.TryCreate(exportFactoryType, valueFactory, metadata) is object lifetimeExportFactory)
+            {
+                return lifetimeExportFactory;
+            }
+
             // ExportFactory.ctor(Func<Tuple<T, Action>>[, TMetadata])
             Type tupleType;
             using (var typeArgs = ArrayRental<Type>.Get(2))
@@ -803,7 +813,7 @@ namespace Microsoft.VisualStudio.Composition
                 ctorArgs.Value[0] = DelegateServices.As(factory, tupleType);
                 if (ctorArgs.Value.Length > 1)
                 {
-                    ctorArgs.Value[1] = this.GetStrongTypedMetadata(exportMetadata, exportFactoryType.GenericTypeArguments[1]);
+                    ctorArgs.Value[1] = metadata!;
                 }
 
                 var ctor = exportFactoryType.GetTypeInfo().GetConstructors()[0];
