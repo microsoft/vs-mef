@@ -395,6 +395,72 @@ namespace Microsoft.VisualStudio.Composition.Tests
             Assert.Equal(1, AsyncDisposablePart.DisposalCount);
         }
 
+        /// <summary>
+        /// Verifies that asynchronously disposing an export created by a sharing boundary export factory
+        /// awaits the asynchronous disposal of the parts in that sharing boundary instead of blocking on it.
+        /// </summary>
+        [Fact]
+        public async Task AsyncDisposableExportFromSharingBoundaryDisposesScopeAsynchronously()
+        {
+            ExportProvider exportProvider = await CreateExportProviderAsync(joinableTaskFactory: null, typeof(AsyncScopeFactory), typeof(AsyncScopeRootPart), typeof(AsyncScopeGatePart));
+            AsyncScopeFactory scopeFactory = exportProvider.GetExportedValue<AsyncScopeFactory>();
+            AsyncDisposableExport<AsyncScopeRootPart> export = scopeFactory.Factory.CreateAsyncDisposableExport();
+            AsyncScopeGatePart gate = export.Value.Gate;
+
+            ValueTask disposal = export.DisposeAsync();
+
+            await gate.DisposalStarted.Task;
+            Assert.False(disposal.IsCompleted);
+            gate.AllowDisposalToComplete.SetResult(null);
+            await disposal;
+            Assert.Equal(1, gate.DisposalCount);
+
+            await exportProvider.DisposeAsync();
+            Assert.Equal(1, gate.DisposalCount);
+        }
+
+        /// <summary>
+        /// Verifies that asynchronously disposing an export created by a .NET MEF export factory
+        /// awaits the asynchronous disposal of the non-shared part it created instead of blocking on it.
+        /// </summary>
+        [Fact]
+        public async Task AsyncDisposableExportFromMefV1ExportFactoryDisposesPartAsynchronously()
+        {
+            ExportProvider exportProvider = await CreateExportProviderAsync(TestUtilities.V1Discovery, joinableTaskFactory: null, typeof(AsyncDisposalGatePart), typeof(AsyncDisposalGatePartFactoryV1));
+            AsyncDisposalGatePartFactoryV1 partFactory = exportProvider.GetExportedValue<AsyncDisposalGatePartFactoryV1>();
+            AsyncDisposableExport<AsyncDisposalGatePart> export = partFactory.Factory.CreateAsyncDisposableExport();
+            AsyncDisposalGatePart part = export.Value;
+
+            ValueTask disposal = export.DisposeAsync();
+
+            await part.DisposalStarted.Task;
+            Assert.False(disposal.IsCompleted);
+            part.AllowDisposalToComplete.SetResult(null);
+            await disposal;
+            Assert.Equal(1, part.DisposalCount);
+
+            await exportProvider.DisposeAsync();
+            Assert.Equal(1, part.DisposalCount);
+        }
+
+        /// <summary>
+        /// Verifies that an export factory not created by VS MEF produces an export whose asynchronous disposal
+        /// invokes the factory's synchronous disposal action.
+        /// </summary>
+        [Fact]
+        public async Task AsyncDisposableExportFromExternalExportFactoryInvokesDisposeAction()
+        {
+            var part = new DualDisposablePart();
+            var exportFactory = new ExportFactory<DualDisposablePart>(() => Tuple.Create(part, new Action(part.Dispose)));
+
+            AsyncDisposableExport<DualDisposablePart> export = exportFactory.CreateAsyncDisposableExport();
+            await export.DisposeAsync();
+
+            Assert.Same(part, export.Value);
+            Assert.True(part.DisposeCalled);
+            Assert.False(part.DisposeAsyncCalled);
+        }
+
         [Fact]
         public async Task GetExportedValueOfExportProviderDoesNotFailContainerDisposal()
         {
@@ -487,6 +553,7 @@ namespace Microsoft.VisualStudio.Composition.Tests
         }
 
         [Export]
+        [MefV1.Export, MefV1.PartCreationPolicy(MefV1.CreationPolicy.NonShared)]
         public class AsyncDisposalGatePart : IAsyncDisposable
         {
             internal TaskCompletionSource<object?> AllowDisposalToComplete { get; } = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -764,6 +831,44 @@ namespace Microsoft.VisualStudio.Composition.Tests
         {
             [MefV1.Import]
             public MefV1.ExportFactory<AsyncDisposablePart> Factory { get; set; } = null!;
+        }
+
+        [MefV1.Export]
+        public class AsyncDisposalGatePartFactoryV1
+        {
+            [MefV1.Import]
+            public MefV1.ExportFactory<AsyncDisposalGatePart> Factory { get; set; } = null!;
+        }
+
+        [Export]
+        public class AsyncScopeFactory
+        {
+            [Import, SharingBoundary("AsyncScope")]
+            public ExportFactory<AsyncScopeRootPart, IDictionary<string, object>> Factory { get; set; } = null!;
+        }
+
+        [Export, Shared("AsyncScope")]
+        public class AsyncScopeRootPart
+        {
+            [Import]
+            public AsyncScopeGatePart Gate { get; set; } = null!;
+        }
+
+        [Export, Shared("AsyncScope")]
+        public class AsyncScopeGatePart : IAsyncDisposable
+        {
+            internal TaskCompletionSource<object?> AllowDisposalToComplete { get; } = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            internal TaskCompletionSource<object?> DisposalStarted { get; } = new TaskCompletionSource<object?>(TaskCreationOptions.RunContinuationsAsynchronously);
+
+            internal int DisposalCount { get; private set; }
+
+            public ValueTask DisposeAsync()
+            {
+                this.DisposalCount++;
+                this.DisposalStarted.SetResult(null);
+                return new ValueTask(this.AllowDisposalToComplete.Task);
+            }
         }
 
         #region Disposable part happy path test
