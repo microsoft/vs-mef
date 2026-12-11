@@ -2,13 +2,6 @@
   "version": 1,
   "isRoot": true,
   "tools": {
-    "powershell": {
-      "version": "7.7.0",
-      "commands": [
-        "pwsh"
-      ],
-      "rollForward": false
-    },
     "dotnet-coverage": {
       "version": "18.12.0",
       "commands": [
@@ -41,6 +34,13 @@
       "version": "10.0.750501",
       "commands": [
         "dotnet-symbol"
+      ],
+      "rollForward": false
+    },
+    "powershell": {
+      "version": "7.7.0",
+      "commands": [
+        "pwsh"
       ],
       "rollForward": false
     }
