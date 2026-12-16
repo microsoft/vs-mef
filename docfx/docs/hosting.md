@@ -101,6 +101,33 @@ The `JoinableTaskFactory` overload is also available from <xref:Microsoft.Visual
 The configured factory applies to the root export provider, sharing boundaries, and parts created by `ExportFactory<T>`.
 See [Disposing MEF parts](parts.md#disposing-mef-parts) for the corresponding part-author guidance.
 
+### Disposing exports created by an ExportFactory
+
+The `Export<T>` and `ExportLifetimeContext<T>` objects returned by `ExportFactory<T>.CreateExport()` can only be disposed synchronously.
+When the factory import specifies a sharing boundary, disposing the export disposes every part in that sharing boundary.
+To dispose those parts asynchronously, use <xref:Microsoft.VisualStudio.Composition.ExportFactoryExtensions.CreateAsyncDisposableExport*>:
+
+```csharp
+[Import, SharingBoundary("Scope")]
+public ExportFactory<ScopeRoot> ScopeFactory { get; set; }
+
+async Task UseScopeAsync()
+{
+    AsyncDisposableExport<ScopeRoot> scope = this.ScopeFactory.CreateAsyncDisposableExport();
+    try
+    {
+        // Use scope.Value.
+    }
+    finally
+    {
+        await scope.DisposeAsync();
+    }
+}
+```
+
+These extension methods support both NuGet MEF (`System.Composition`) and .NET MEF (`System.ComponentModel.Composition`) export factories.
+When the export factory was not created by VS MEF, `DisposeAsync` disposes the export synchronously.
+
 ## Migrating from .NET MEF or NuGet MEF
 
 ### Where is <xref:System.ComponentModel.Composition.Hosting.DirectoryCatalog>?
