@@ -228,7 +228,10 @@ namespace Microsoft.VisualStudio.Composition
 
             foreach (var member in declaredFields.Concat<MemberInfo>(declaredProperties))
             {
-                if (!member.IsStatic())
+                // Check for import attributes before resolving the member type: FieldType/PropertyType
+                // forces the CLR to load the member's type (and its assembly), which dominates discovery cost
+                // for the many members that are not imports.
+                if (!member.IsStatic() && (member.IsAttributeDefined<ImportAttribute>() || member.IsAttributeDefined<ImportManyAttribute>()))
                 {
                     try
                     {

@@ -85,11 +85,14 @@ namespace Microsoft.VisualStudio.Composition
 
             // Construct our part builders, initialized with all their imports satisfied.
             // We explicitly use reference equality because ComposablePartDefinition.Equals is too slow, and unnecessary for this.
+            var partDefinitions = customizedCatalog.Parts.ToArray();
+            var satisfyingImportsByPart = new ImmutableDictionary<ImportDefinitionBinding, IReadOnlyList<ExportDefinitionBinding>>[partDefinitions.Length];
+            System.Threading.Tasks.Parallel.For(0, partDefinitions.Length, i =>
+                satisfyingImportsByPart[i] = partDefinitions[i].Imports.ToImmutableDictionary(imp => imp, imp => customizedCatalog.GetExports(imp.ImportDefinition)));
             var partBuilders = new Dictionary<ComposablePartDefinition, PartBuilder>(ReferenceEquality<ComposablePartDefinition>.Default);
-            foreach (ComposablePartDefinition partDefinition in customizedCatalog.Parts)
+            for (int i = 0; i < partDefinitions.Length; i++)
             {
-                var satisfyingImports = partDefinition.Imports.ToImmutableDictionary(i => i, i => customizedCatalog.GetExports(i.ImportDefinition));
-                partBuilders.Add(partDefinition, new PartBuilder(partDefinition, satisfyingImports));
+                partBuilders.Add(partDefinitions[i], new PartBuilder(partDefinitions[i], satisfyingImportsByPart[i]));
             }
 
             // Create a lookup table that gets all immediate importers for each part.
@@ -136,14 +139,23 @@ namespace Microsoft.VisualStudio.Composition
             var metadataViewsAndProviders = GetMetadataViewProvidersMap(customizedCatalog);
 
             // Validate configuration.
+            // PERF: Validation of each part and loop detection are independent, read-only analyses of the composed graph,
+            // so run them concurrently. Errors are still collected in the same (deterministic) order as a serial run.
+            var partsArray = parts.ToArray();
+            var validationResults = new List<ComposedPartDiagnostic>[partsArray.Length];
+            List<ComposedPartDiagnostic>? loopErrors = null;
+            System.Threading.Tasks.Parallel.Invoke(
+                () => loopErrors = FindLoops(parts).ToList(),
+                () => System.Threading.Tasks.Parallel.For(0, partsArray.Length, i => validationResults[i] = partsArray[i].Validate(metadataViewsAndProviders).ToList()));
+
             var errors = new List<ComposedPartDiagnostic>();
-            foreach (var part in parts)
+            foreach (var result in validationResults)
             {
-                errors.AddRange(part.Validate(metadataViewsAndProviders));
+                errors.AddRange(result);
             }
 
             // Detect loops of all non-shared parts.
-            errors.AddRange(FindLoops(parts));
+            errors.AddRange(loopErrors!);
 
             var initiallyViableParts = parts.Except(errors.SelectMany(error => error.Parts));
             errors.AddRange(FindPartsInUncreatableSharingBoundaries(initiallyViableParts, sharingBoundaryOverrides));
@@ -375,6 +387,13 @@ namespace Microsoft.VisualStudio.Composition
                 filter => (part => partsAndDirectImports[part].Where(filter).Select(ip => ip.Value));
             var visited = new HashSet<ComposedPart>();
 
+            // PERF: A path from a part back to itself exists only if the part sits in a non-trivial strongly connected component
+            // (or has a self edge), and a path from B to A where A->B is an edge exists only if A and B share a component.
+            // Computing components once lets us skip the O(V*E) depth-first searches for the vast majority of parts that
+            // cannot be on a loop, while still producing exactly the same diagnostics (and paths) for those that are.
+            Func<KeyValuePair<ImportDefinitionBinding, ComposedPart>, bool> nonSharedFilter = ip => !ip.Key.IsExportFactory && (!ip.Value.Definition.IsShared || PartCreationPolicyConstraint.IsNonSharedInstanceRequired(ip.Key.ImportDefinition));
+            StronglyConnectedComponents nonSharedComponents = StronglyConnectedComponents.Compute(partsAndDirectImports, nonSharedFilter);
+
             // Find any loops of exclusively non-shared parts.
             var nonSharedPartsInLoops = new HashSet<ComposedPart>();
             foreach (var part in partsAndDirectImports.Keys)
@@ -385,8 +404,13 @@ namespace Microsoft.VisualStudio.Composition
                     continue;
                 }
 
+                if (!nonSharedComponents.MayBeOnCycle(part))
+                {
+                    continue;
+                }
+
                 visited.Clear();
-                var path = PathExistsBetween(part, part, getDirectLinksWithFilter(ip => !ip.Key.IsExportFactory && (!ip.Value.Definition.IsShared || PartCreationPolicyConstraint.IsNonSharedInstanceRequired(ip.Key.ImportDefinition))), visited);
+                var path = PathExistsBetween(part, part, getDirectLinksWithFilter(nonSharedFilter), visited);
                 if (!path.IsEmpty)
                 {
                     path = path.Push(part);
@@ -397,6 +421,7 @@ namespace Microsoft.VisualStudio.Composition
 
             // Find loops even with shared parts where an importing constructor is involved.
             Func<KeyValuePair<ImportDefinitionBinding, ComposedPart>, bool> importingConstructorFilter = ip => !ip.Key.IsExportFactory && !ip.Key.IsLazy;
+            StronglyConnectedComponents importingConstructorComponents = StronglyConnectedComponents.Compute(partsAndDirectImports, importingConstructorFilter);
             foreach (var partAndImports in partsAndDirectImports)
             {
                 var importingPart = partAndImports.Key;
@@ -404,7 +429,7 @@ namespace Microsoft.VisualStudio.Composition
                 {
                     var importDefinitionBinding = import.Key;
                     var satisfyingPart = import.Value;
-                    if (importDefinitionBinding.ImportingParameterRef != null && importingConstructorFilter(import))
+                    if (importDefinitionBinding.ImportingParameterRef != null && importingConstructorFilter(import) && importingConstructorComponents.AreInSameComponent(importingPart, satisfyingPart))
                     {
                         visited.Clear();
                         var path = PathExistsBetween(satisfyingPart, importingPart, getDirectLinksWithFilter(importingConstructorFilter), visited);
@@ -415,6 +440,157 @@ namespace Microsoft.VisualStudio.Composition
                         }
                     }
                 }
+            }
+        }
+
+        /// <summary>
+        /// The strongly connected components of a filtered part graph, computed with an iterative form of Tarjan's algorithm.
+        /// </summary>
+        private sealed class StronglyConnectedComponents
+        {
+            private readonly Dictionary<ComposedPart, int> componentByPart;
+            private readonly HashSet<int> cyclicComponents;
+
+            private StronglyConnectedComponents(Dictionary<ComposedPart, int> componentByPart, HashSet<int> cyclicComponents)
+            {
+                this.componentByPart = componentByPart;
+                this.cyclicComponents = cyclicComponents;
+            }
+
+            /// <summary>
+            /// Gets a value indicating whether a path may lead from <paramref name="part"/> back to itself.
+            /// </summary>
+            internal bool MayBeOnCycle(ComposedPart part) => this.cyclicComponents.Contains(this.componentByPart[part]);
+
+            internal bool AreInSameComponent(ComposedPart a, ComposedPart b) => this.componentByPart[a] == this.componentByPart[b];
+
+            internal static StronglyConnectedComponents Compute(
+                Dictionary<ComposedPart, IReadOnlyList<KeyValuePair<ImportDefinitionBinding, ComposedPart>>> graph,
+                Func<KeyValuePair<ImportDefinitionBinding, ComposedPart>, bool> edgeFilter)
+            {
+                // Materialize the filtered adjacency lists once.
+                var nodes = new List<ComposedPart>(graph.Count);
+                var indexByPart = new Dictionary<ComposedPart, int>(graph.Count);
+                foreach (ComposedPart part in graph.Keys)
+                {
+                    indexByPart.Add(part, nodes.Count);
+                    nodes.Add(part);
+                }
+
+                var successors = new int[nodes.Count][];
+                var selfEdge = new bool[nodes.Count];
+                var scratch = new List<int>();
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    scratch.Clear();
+                    foreach (var edge in graph[nodes[i]])
+                    {
+                        if (edgeFilter(edge))
+                        {
+                            int target = indexByPart[edge.Value];
+                            scratch.Add(target);
+                            if (target == i)
+                            {
+                                selfEdge[i] = true;
+                            }
+                        }
+                    }
+
+                    successors[i] = scratch.ToArray();
+                }
+
+                var index = new int[nodes.Count];
+                var lowLink = new int[nodes.Count];
+                var onStack = new bool[nodes.Count];
+                var component = new int[nodes.Count];
+                for (int i = 0; i < index.Length; i++)
+                {
+                    index[i] = -1;
+                }
+
+                var tarjanStack = new Stack<int>();
+                var callStack = new Stack<(int Node, int NextSuccessor)>();
+                var cyclicComponents = new HashSet<int>();
+                int nextIndex = 0;
+                int nextComponent = 0;
+
+                for (int root = 0; root < nodes.Count; root++)
+                {
+                    if (index[root] != -1)
+                    {
+                        continue;
+                    }
+
+                    index[root] = lowLink[root] = nextIndex++;
+                    tarjanStack.Push(root);
+                    onStack[root] = true;
+                    callStack.Push((root, 0));
+
+                    while (callStack.Count > 0)
+                    {
+                        var (node, nextSuccessor) = callStack.Pop();
+                        int[] nodeSuccessors = successors[node];
+                        bool descended = false;
+                        while (nextSuccessor < nodeSuccessors.Length)
+                        {
+                            int successor = nodeSuccessors[nextSuccessor++];
+                            if (index[successor] == -1)
+                            {
+                                callStack.Push((node, nextSuccessor));
+                                index[successor] = lowLink[successor] = nextIndex++;
+                                tarjanStack.Push(successor);
+                                onStack[successor] = true;
+                                callStack.Push((successor, 0));
+                                descended = true;
+                                break;
+                            }
+                            else if (onStack[successor])
+                            {
+                                lowLink[node] = Math.Min(lowLink[node], index[successor]);
+                            }
+                        }
+
+                        if (descended)
+                        {
+                            continue;
+                        }
+
+                        if (lowLink[node] == index[node])
+                        {
+                            int size = 0;
+                            int member;
+                            do
+                            {
+                                member = tarjanStack.Pop();
+                                onStack[member] = false;
+                                component[member] = nextComponent;
+                                size++;
+                            }
+                            while (member != node);
+
+                            if (size > 1 || selfEdge[node])
+                            {
+                                cyclicComponents.Add(nextComponent);
+                            }
+
+                            nextComponent++;
+                        }
+
+                        if (callStack.Count > 0)
+                        {
+                            int parent = callStack.Peek().Node;
+                            lowLink[parent] = Math.Min(lowLink[parent], lowLink[node]);
+                        }
+                    }
+                }
+
+                var componentByPart = new Dictionary<ComposedPart, int>(nodes.Count);
+                for (int i = 0; i < nodes.Count; i++)
+                {
+                    componentByPart.Add(nodes[i], component[i]);
+                }
+
+                return new StronglyConnectedComponents(componentByPart, cyclicComponents);
             }
         }
 
